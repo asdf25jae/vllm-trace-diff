@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Local profiling artifacts (keep large traces out of git)
+*.nsys-rep
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
