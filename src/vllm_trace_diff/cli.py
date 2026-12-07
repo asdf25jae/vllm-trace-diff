@@ -67,11 +67,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument(
         "--base-nvtx",
         default=None,
-        help="Override NVTX bookmark glob for the baseline trace (takes precedence over --nvtx).",    )
+        help="Override NVTX bookmark glob for the baseline trace (takes precedence over --nvtx).",
+    )
     p_diff.add_argument(
         "--head-nvtx",
         default=None,
-        help="Override NVTX bookmark glob for the candidate trace (takes precedence over --nvtx).",    )
+        help="Override NVTX bookmark glob for the candidate trace (takes precedence over --nvtx).",
+    )
     p_diff.add_argument(
         "--format",
         choices=("term", "md", "json"),
