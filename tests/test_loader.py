@@ -9,6 +9,11 @@ import pytest
 
 from vllm_trace_diff.hw_metrics import resolve_metric_ids
 from vllm_trace_diff.loader import (
+    GraphTraceEvent,
+    KernelEvent,
+    RawTraceWindow,
+    RuntimeLaunchCounts,
+    compute_trace_bubbles,
     ensure_sqlite_path,
     get_gpu_name,
     load_raw_trace,
@@ -256,3 +261,70 @@ def test_readonly_and_unsupported_extensions(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported trace file extension"):
         ensure_sqlite_path(tmp_path / "trace.csv")
+
+
+def test_compute_trace_bubbles_includes_graph_trace_in_default_mode(tmp_path: Path) -> None:
+    db_path = _create_synthetic_trace(tmp_path / "sample.sqlite")
+    raw = load_raw_trace(db_path, nvtx_pattern="vllm_decode*")
+    # Window [1000, 3000] (2000 ns):
+    #   kernels clipped: [1000, 1400] (400 ns), [1500, 2200] (700 ns)
+    #   memcpy:          [1450, 1490] (40 ns)
+    #   graph_trace:     [2300, 2900] (600 ns) — must be included since graph_node_id is None!
+    #   Total busy = 1740 ns (87.0%), idle = 260 ns (13.0%)
+    #   Idle gaps: [1400, 1450], [1490, 1500], [2200, 2300], [2900, 3000]
+    #   Sync event [2200, 2300] completely overlaps idle gap [2200, 2300] -> 100 ns (0.0001 ms)
+    bubbles = compute_trace_bubbles(raw)
+    assert bubbles.gpu_busy_pct == pytest.approx(87.0)
+    assert bubbles.gpu_idle_pct == pytest.approx(13.0)
+    assert bubbles.total_gaps == 4
+    assert bubbles.sync_overlap_idle_ms == pytest.approx(0.0001)
+
+
+def test_compute_trace_bubbles_deduplicates_node_level_graph_trace() -> None:
+    # --cuda-graph-trace=node populates BOTH node kernels (graph_node_id != None)
+    # AND the enclosing GRAPH_TRACE [0, 1_000_000]. We must exclude GRAPH_TRACE so the
+    # 200 us intra-graph gap [400_000, 600_000] is preserved instead of masked!
+    raw = RawTraceWindow(
+        path="node_trace.sqlite",
+        gpu_name="NVIDIA A100-SXM4-40GB",
+        nvtx_range="vllm_decode",
+        t0=0,
+        t1=1_000_000,
+        tables=frozenset(),
+        kernels=[
+            KernelEvent(0, 400_000, 0, "gemm", "gemm", graph_node_id=1),
+            KernelEvent(600_000, 1_000_000, 0, "attn", "attn", graph_node_id=2),
+        ],
+        graph_traces=[GraphTraceEvent(0, 1_000_000, 0)],
+        memcpys=[],
+        runtime=RuntimeLaunchCounts(kernel_launches=0, graph_launches=1),
+        sync_intervals=[],
+        hw_metric_ids={},
+    )
+    bubbles = compute_trace_bubbles(raw)
+    assert bubbles.gpu_busy_pct == pytest.approx(80.0)
+    assert bubbles.gpu_idle_pct == pytest.approx(20.0)
+    assert bubbles.total_gaps == 1
+    assert bubbles.max_gap_ms == pytest.approx(0.2)
+
+
+def test_graph_node_id_zero_does_not_drop_graph_trace() -> None:
+    # Older nsys versions can emit graphNodeId=0 (instead of NULL) for regular kernels.
+    # Zero must NOT trigger node-level deduplication or drop GRAPH_TRACE spans.
+    raw = RawTraceWindow(
+        path="legacy_trace.sqlite",
+        gpu_name="NVIDIA A100-SXM4-40GB",
+        nvtx_range="vllm_decode",
+        t0=0,
+        t1=1_000_000,
+        tables=frozenset(),
+        kernels=[KernelEvent(0, 100_000, 0, "gemm", "gemm", graph_node_id=0)],
+        graph_traces=[GraphTraceEvent(200_000, 1_000_000, 0)],
+        memcpys=[],
+        runtime=RuntimeLaunchCounts(kernel_launches=1, graph_launches=1),
+        sync_intervals=[],
+        hw_metric_ids={},
+    )
+    bubbles = compute_trace_bubbles(raw)
+    assert bubbles.gpu_busy_pct == pytest.approx(90.0)
+    assert bubbles.gpu_idle_pct == pytest.approx(10.0)
