@@ -1,8 +1,11 @@
 """Unit tests for sweep-line interval merging, idle gaps, and sync-stall overlap."""
 
+import pytest
+
 from vllm_trace_diff.classifier import classify_kernel
 from vllm_trace_diff.intervals import (
     clip_intervals,
+    compute_bubble_stats,
     extract_idle_gaps,
     merge_intervals,
     overlap_duration_ns,
@@ -45,3 +48,51 @@ def test_kernel_classifier_known_vllm_kernels() -> None:
     assert classify_kernel("_gumbel_sample_kernel") == "Sampling / Logits"
     assert classify_kernel("ncclDevKernel_AllReduce_Sum_bf16") == "Collective Comms"
     assert classify_kernel("some_custom_helper_kernel") == "Other Kernels"
+
+
+def test_compute_bubble_stats_single_gpu_and_sync_overlap() -> None:
+    # 1.0 ms window [0, 1_000_000 ns]:
+    # Busy spans (with stream overlap): [0, 300_000] U [200_000, 400_000] -> [0, 400_000]
+    # Small gap: [400_000, 410_000] (10 us <= 20 us threshold)
+    # Busy span: [410_000, 700_000]
+    # Large gap: [700_000, 1_000_000] (300 us > 20 us threshold)
+    # Total busy = 690_000 ns (69.0%), total idle = 310_000 ns (31.0%)
+    device_intervals = {
+        0: [(0, 300_000), (200_000, 400_000), (410_000, 700_000)],
+    }
+    # One sync completely during busy GPU time [50_000, 250_000] (must be ignored!),
+    # plus one sync overlapping the idle gap [650_000, 850_000] -> 150_000 ns idle overlap.
+    syncs = [(50_000, 250_000), (650_000, 850_000)]
+
+    stats = compute_bubble_stats(device_intervals, t0=0, t1=1_000_000, sync_intervals=syncs)
+    assert stats.gpu_busy_ms == pytest.approx(0.69)
+    assert stats.gpu_idle_ms == pytest.approx(0.31)
+    assert stats.gpu_busy_pct == pytest.approx(69.0)
+    assert stats.gpu_idle_pct == pytest.approx(31.0)
+    assert stats.total_gaps == 2
+    assert stats.sig_gaps_20us == 1
+    assert stats.max_gap_ms == pytest.approx(0.3)
+    assert stats.p95_gap_us == pytest.approx(285.5)
+    assert stats.sync_overlap_idle_ms == pytest.approx(0.15)
+
+
+def test_compute_bubble_stats_multi_gpu_averages_cleanly() -> None:
+    # 1.0 ms window: GPU 0 is 80% busy, GPU 1 is 40% busy -> average 60% busy / 40% idle.
+    device_intervals = {
+        0: [(0, 800_000)],
+        1: [(0, 400_000)],
+    }
+    stats = compute_bubble_stats(device_intervals, t0=0, t1=1_000_000)
+    assert stats.gpu_busy_pct == pytest.approx(60.0)
+    assert stats.gpu_idle_pct == pytest.approx(40.0)
+    assert stats.total_gaps == 2
+    assert stats.sig_gaps_20us == 2
+    assert stats.max_gap_ms == pytest.approx(0.6)
+
+
+def test_compute_bubble_stats_empty_device_intervals() -> None:
+    stats = compute_bubble_stats({}, t0=0, t1=1_000_000)
+    assert stats.gpu_busy_pct == pytest.approx(0.0)
+    assert stats.gpu_idle_pct == pytest.approx(100.0)
+    assert stats.total_gaps == 1
+    assert stats.max_gap_ms == pytest.approx(1.0)

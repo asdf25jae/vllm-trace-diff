@@ -7,13 +7,14 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
 from vllm_trace_diff.hw_metrics import resolve_metric_ids
-from vllm_trace_diff.intervals import Interval
-from vllm_trace_diff.models import TraceSummary
+from vllm_trace_diff.intervals import Interval, compute_bubble_stats
+from vllm_trace_diff.models import BubbleStats, TraceSummary
 
 
 @dataclass(frozen=True)
@@ -184,7 +185,19 @@ def resolve_time_window(
     nvtx_pattern: str | None = None,
     tables: set[str] | None = None,
 ) -> tuple[str, int, int]:
-    """Resolve the analysis ``(label, t0_ns, t1_ns)`` window from NVTX or full GPU span."""
+    """Resolve the analysis ``(label, t0_ns, t1_ns)`` window from NVTX or full GPU span.
+
+    Examples:
+        - Single NVTX match:
+          ``resolve_time_window(conn, "vllm_*")``
+          -> ``("vllm_b8_p32_o128_cudagraph", 35822343, 1618436719)``
+        - Multiple NVTX matches (spans earliest start to latest end):
+          ``resolve_time_window(conn, "step_*")``
+          -> ``("step_* (4 ranges)", 1000, 9500)``
+        - No ``--nvtx`` given (falls back to full GPU activity span):
+          ``resolve_time_window(conn, None)``
+          -> ``("<full trace>", 100, 5500)``
+    """
     tables = get_table_names(conn) if tables is None else tables
 
     if nvtx_pattern is not None:
@@ -382,7 +395,17 @@ def load_runtime_launch_counts(
     t1: int,
     tables: set[str] | None = None,
 ) -> RuntimeLaunchCounts:
-    """Count CPU-side kernel launches and CUDA graph launches overlapping ``[t0, t1]``."""
+    """Count CPU-side kernel launches and CUDA graph launches overlapping ``[t0, t1]``.
+
+    Captures both CUDA Runtime (``cudaLaunchKernel*``, ``cudaGraphLaunch*``) and CUDA Driver
+    (``cuLaunchKernel*`` / ``cuLaunchKernelEx``, ``cuGraphLaunch*``) APIs used by Triton and
+    FlashAttention, while ignoring non-launch calls such as ``cudaMemcpyAsync*``.
+
+    Example:
+        On ``trace_1b_decode.sqlite`` (``vllm_*``):
+        ``1080 cudaLaunchKernel_v7000 + 1031 cuLaunchKernelEx`` -> ``kernel_launches=2111``;
+        ``156 cudaGraphLaunch_v10000`` -> ``graph_launches=156``.
+    """
     tables = get_table_names(conn) if tables is None else tables
     if "CUPTI_ACTIVITY_KIND_RUNTIME" not in tables or "StringIds" not in tables:
         return RuntimeLaunchCounts(kernel_launches=0, graph_launches=0)
@@ -442,7 +465,14 @@ def load_sync_events(
 
 
 def load_raw_trace(trace_path: Path, nvtx_pattern: str | None = None) -> RawTraceWindow:
-    """Open an nsys trace read-only, resolve ``[t0, t1]``, and load all window-scoped events."""
+    """Open an nsys trace read-only, resolve ``[t0, t1]``, and load all window-scoped events.
+
+    Example:
+        ``raw = load_raw_trace(Path("trace_1b_decode.sqlite"), nvtx_pattern="vllm_*")``
+        - ``raw.gpu_name``   -> ``"NVIDIA A100-SXM4-40GB"``
+        - ``raw.window_ms``  -> ``1582.61``
+        - ``len(raw.kernels)`` / ``len(raw.graph_traces)`` -> ``2111`` / ``156``
+    """
     sqlite_path = ensure_sqlite_path(trace_path)
     with closing(open_readonly_sqlite(sqlite_path)) as conn:
         tables = get_table_names(conn)
@@ -471,15 +501,83 @@ def load_raw_trace(trace_path: Path, nvtx_pattern: str | None = None) -> RawTrac
     )
 
 
+def build_device_gpu_intervals(raw: RawTraceWindow) -> dict[int, list[Interval]]:
+    """Collect GPU busy intervals per deviceId, deduplicating node-level CUDA graph traces.
+
+    When a trace was captured with ``--cuda-graph-trace=node``, ``CUPTI_ACTIVITY_KIND_KERNEL``
+    contains individual graph-node kernels (``graph_node_id is not None``) alongside the enclosing
+    ``CUPTI_ACTIVITY_KIND_GRAPH_TRACE`` span. In that mode we exclude ``GRAPH_TRACE`` spans for
+    that device so intra-graph micro-gaps are preserved instead of papered over.
+
+    Example:
+        >>> # Node-level trace: graph_node_id=1 on GPU 0 drops the enclosing GRAPH_TRACE (0, 1000).
+        >>> raw = RawTraceWindow(
+        ...     path="t.sqlite", gpu_name="A100", nvtx_range="vllm", t0=0, t1=1000,
+        ...     tables=frozenset(),
+        ...     kernels=[KernelEvent(0, 400, 0, "gemm", "gemm", graph_node_id=1)],
+        ...     graph_traces=[GraphTraceEvent(0, 1000, 0)],
+        ...     memcpys=[MemcpyEvent(700, 800, 0, 1024, "Host-to-Device")],
+        ...     runtime=RuntimeLaunchCounts(0, 1), sync_intervals=[], hw_metric_ids={},
+        ... )
+        >>> build_device_gpu_intervals(raw)
+        {0: [(0, 400), (700, 800)]}
+    """
+    by_device: dict[int, list[Interval]] = defaultdict(list)
+    devices_with_graph_nodes: set[int] = set()
+
+    for kernel in raw.kernels:
+        by_device[kernel.device_id].append((kernel.start, kernel.end))
+        if kernel.graph_node_id is not None:
+            devices_with_graph_nodes.add(kernel.device_id)
+
+    for graph in raw.graph_traces:
+        if graph.device_id not in devices_with_graph_nodes:
+            by_device[graph.device_id].append((graph.start, graph.end))
+
+    for memcpy in raw.memcpys:
+        by_device[memcpy.device_id].append((memcpy.start, memcpy.end))
+
+    return dict(by_device)
+
+
+def compute_trace_bubbles(raw: RawTraceWindow) -> BubbleStats:
+    """Compute merged-stream GPU busy/idle and idle-overlap sync stats for a RawTraceWindow.
+
+    Example:
+        >>> raw = RawTraceWindow(
+        ...     path="t.sqlite", gpu_name="A100", nvtx_range="vllm", t0=0, t1=1_000_000,
+        ...     tables=frozenset(),
+        ...     kernels=[KernelEvent(0, 500_000, 0, "gemm", "gemm")],
+        ...     graph_traces=[GraphTraceEvent(600_000, 1_000_000, 0)],
+        ...     memcpys=[], runtime=RuntimeLaunchCounts(1, 1),
+        ...     sync_intervals=[(500_000, 550_000)], hw_metric_ids={},
+        ... )
+        >>> b = compute_trace_bubbles(raw)
+        >>> (b.gpu_busy_pct, b.gpu_idle_pct, b.total_gaps, b.sync_overlap_idle_ms)
+        (90.0, 10.0, 1, 0.05)
+    """
+    device_intervals = build_device_gpu_intervals(raw)
+    return compute_bubble_stats(
+        device_intervals,
+        raw.t0,
+        raw.t1,
+        sync_intervals=raw.sync_intervals,
+    )
+
+
 def load_trace_summary(trace_path: Path, nvtx_pattern: str | None = None) -> TraceSummary:
     """Parse an nsys .sqlite (or .nsys-rep) trace into a normalized TraceSummary.
 
-    TODO (Milestones 2-3): Wire `load_raw_trace(...)` into:
-      1. Per-device sweep-line interval merging + idle-gap sync-stall overlap (`intervals.py`).
-      2. Kernel taxonomy bucketing (`classifier.py`) & HW metric percentiles (`hw_metrics.py`).
+    Planned usage (wired in Milestone 3):
+        ``summary = load_trace_summary(Path("trace_1b_decode.sqlite"), nvtx_pattern="vllm_*")``
+        returns a ``TraceSummary`` with ``bubbles``, ``categories``, ``hw_metrics``, and
+        single-trace ``diagnoses``.
+
+    TODO (Milestone 3): Wire `load_raw_trace(...)` + `compute_trace_bubbles(...)` together with:
+      1. Kernel taxonomy bucketing (`classifier.py`) & memcpy totals.
+      2. HW metric percentiles (`hw_metrics.py`).
       3. Single-trace bottleneck heuristics (`diagnostics.py`).
     """
     raise NotImplementedError(
-        "TraceSummary assembly (bubble stats, categories, HW metrics) "
-        "will be wired in Milestones 2-3."
+        "TraceSummary assembly (categories, HW metrics, diagnostics) will be wired in Milestone 3."
     )
