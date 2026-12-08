@@ -197,7 +197,9 @@ def compute_bubble_stats(
 
     For single-GPU traces, returns the exact per-device metrics. For multi-GPU traces,
     averages busy/idle/sync percentages and durations across active devices while aggregating
-    gap counts and tail latencies across all devices.
+    gap counts and tail latencies across all devices. Note: ``sync_intervals`` are currently
+    applied as host-wide sync spans (exact for single-GPU traces; per-device sync scoping is
+    deferred for multi-GPU v0.2).
 
     Example:
         >>> # 2 GPUs in a 1 ms window: GPU 0 is 80% busy, GPU 1 is 40% busy -> 60% average busy.

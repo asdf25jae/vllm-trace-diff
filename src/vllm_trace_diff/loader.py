@@ -527,7 +527,8 @@ def build_device_gpu_intervals(raw: RawTraceWindow) -> dict[int, list[Interval]]
 
     for kernel in raw.kernels:
         by_device[kernel.device_id].append((kernel.start, kernel.end))
-        if kernel.graph_node_id is not None:
+        # Guard against older nsys versions storing 0 instead of NULL for non-graph kernels.
+        if kernel.graph_node_id is not None and kernel.graph_node_id > 0:
             devices_with_graph_nodes.add(kernel.device_id)
 
     for graph in raw.graph_traces:

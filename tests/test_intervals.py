@@ -9,6 +9,7 @@ from vllm_trace_diff.intervals import (
     extract_idle_gaps,
     merge_intervals,
     overlap_duration_ns,
+    percentile,
 )
 
 
@@ -96,3 +97,50 @@ def test_compute_bubble_stats_empty_device_intervals() -> None:
     assert stats.gpu_idle_pct == pytest.approx(100.0)
     assert stats.total_gaps == 1
     assert stats.max_gap_ms == pytest.approx(1.0)
+
+
+def test_compute_bubble_stats_full_busy_and_zero_window() -> None:
+    # 100% busy GPU: zero idle gaps, zero sync-on-idle overlap.
+    full = compute_bubble_stats(
+        {0: [(0, 1_000_000)]},
+        t0=0,
+        t1=1_000_000,
+        sync_intervals=[(100_000, 900_000)],
+    )
+    assert full.gpu_busy_pct == pytest.approx(100.0)
+    assert full.gpu_idle_pct == pytest.approx(0.0)
+    assert full.total_gaps == 0
+    assert full.sig_gaps_20us == 0
+    assert full.p95_gap_us == pytest.approx(0.0)
+    assert full.max_gap_ms == pytest.approx(0.0)
+    assert full.sync_overlap_idle_ms == pytest.approx(0.0)
+
+    # Zero-width or inverted window degrades cleanly to all-zero stats.
+    for t0, t1 in ((1_000, 1_000), (2_000, 1_000)):
+        zero = compute_bubble_stats({0: [(0, 5_000)]}, t0=t0, t1=t1)
+        assert zero.gpu_busy_ms == 0.0
+        assert zero.gpu_idle_ms == 0.0
+        assert zero.total_gaps == 0
+
+
+def test_compute_bubble_stats_sig_gap_threshold_boundary() -> None:
+    # Exactly 20_000 ns (20 us) is NOT > 20 us; 20_001 ns IS > 20 us.
+    device_intervals = {
+        0: [
+            (0, 100_000),
+            (120_000, 200_000),  # gap of exactly 20_000 ns
+            (220_001, 300_000),  # gap of 20_001 ns
+        ]
+    }
+    stats = compute_bubble_stats(device_intervals, t0=0, t1=300_000)
+    assert stats.total_gaps == 2
+    assert stats.sig_gaps_20us == 1
+
+
+def test_percentile_edge_cases() -> None:
+    assert percentile([], 50.0) == 0.0
+    assert percentile([42], 95.0) == 42.0
+    assert percentile([10, 20, 30, 40], 0.0) == 10.0
+    assert percentile([10, 20, 30, 40], 100.0) == 40.0
+    assert percentile([10, 20, 30, 40], -10.0) == 10.0
+    assert percentile([10, 20, 30, 40], 150.0) == 40.0
