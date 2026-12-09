@@ -111,6 +111,7 @@ def percentile(sorted_values: Sequence[int | float], pct: float) -> float:
     if len(sorted_values) == 1:
         return float(sorted_values[0])
     clamped = max(0.0, min(100.0, pct))
+    # Real-number index where the percentile would exist in the sorted sequence.
     rank = (clamped / 100.0) * (len(sorted_values) - 1)
     lo = int(rank)
     hi = min(lo + 1, len(sorted_values) - 1)
@@ -197,9 +198,7 @@ def compute_bubble_stats(
 
     For single-GPU traces, returns the exact per-device metrics. For multi-GPU traces,
     averages busy/idle/sync percentages and durations across active devices while aggregating
-    gap counts and tail latencies across all devices. Note: ``sync_intervals`` are currently
-    applied as host-wide sync spans (exact for single-GPU traces; per-device sync scoping is
-    deferred for multi-GPU v0.2).
+    gap counts and tail latencies across all devices.
 
     Example:
         >>> # 2 GPUs in a 1 ms window: GPU 0 is 80% busy, GPU 1 is 40% busy -> 60% average busy.
