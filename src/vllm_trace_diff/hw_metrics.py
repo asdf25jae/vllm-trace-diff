@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import defaultdict
 
+from vllm_trace_diff.intervals import percentile
 from vllm_trace_diff.models import HwMetricStats
 
 TARGET_HW_METRICS: dict[str, str] = {
@@ -11,8 +13,8 @@ TARGET_HW_METRICS: dict[str, str] = {
     "tensor_active": "Tensor Active [Throughput %]",
     "dram_read": "DRAM Read Bandwidth [Throughput %]",
     "dram_write": "DRAM Write Bandwidth [Throughput %]",
-    "pcie_rx": "PCIe RX Throughput [GB/s]",
-    "pcie_tx": "PCIe TX Throughput [GB/s]",
+    "pcie_rx": "PCIe RX Throughput [Throughput %]",
+    "pcie_tx": "PCIe TX Throughput [Throughput %]",
 }
 
 
@@ -72,10 +74,69 @@ def resolve_metric_ids(
     return resolved
 
 
-def load_hw_metrics(conn: sqlite3.Connection, t0: int, t1: int) -> dict[str, HwMetricStats]:
-    """Resolve metricIds by metricName and compute p50/p95/mean within [t0, t1].
+def load_hw_metrics(
+    conn: sqlite3.Connection,
+    t0: int,
+    t1: int,
+    tables: set[str] | None = None,
+) -> dict[str, HwMetricStats]:
+    """Resolve metricIds by metricName and compute p50/p95/mean within ``[t0, t1]``.
 
-    TODO (Milestone 3): Query GPU_METRICS using resolve_metric_ids(conn) and compute
-    p50/p95/mean percentiles, degrading cleanly when GPU_METRICS is absent.
+    Degrades cleanly to ``{}`` when a trace was captured without ``--gpu-metrics-devices=all``
+    (or when no hardware counter samples fall inside ``[t0, t1]``).
     """
-    raise NotImplementedError("HW metrics aggregation will be implemented in Milestone 3.")
+    if tables is None:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+
+    if "GPU_METRICS" not in tables or "TARGET_INFO_GPU_METRICS" not in tables:
+        return {}
+
+    resolved = resolve_metric_ids(conn, tables)
+    if not resolved:
+        return {}
+
+    pair_to_key: dict[tuple[int, int], str] = {}
+    metric_ids: set[int] = set()
+    for key, pairs in resolved.items():
+        for type_id, metric_id in pairs:
+            pair_to_key[(type_id, metric_id)] = key
+            metric_ids.add(metric_id)
+
+    placeholders = ", ".join("?" for _ in metric_ids)
+    sorted_ids = sorted(metric_ids)
+    rows = conn.execute(
+        f"""
+        SELECT typeId, metricId, value
+        FROM GPU_METRICS
+        WHERE timestamp >= ? AND timestamp <= ?
+          AND metricId IN ({placeholders})
+        """,
+        (t0, t1, *sorted_ids),
+    ).fetchall()
+
+    samples_by_key: dict[str, list[float]] = defaultdict(list)
+    for type_id, metric_id, value in rows:
+        if value is None:
+            continue
+        key = pair_to_key.get((int(type_id), int(metric_id)))
+        if key is not None:
+            samples_by_key[key].append(float(value))
+
+    stats: dict[str, HwMetricStats] = {}
+    for key in TARGET_HW_METRICS:
+        values = samples_by_key.get(key)
+        if not values:
+            continue
+        values.sort()
+        stats[key] = HwMetricStats(
+            p50=percentile(values, 50.0),
+            p95=percentile(values, 95.0),
+            mean=sum(values) / len(values),
+            samples=len(values),
+        )
+    return stats

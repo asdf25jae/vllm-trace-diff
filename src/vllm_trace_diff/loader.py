@@ -12,7 +12,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-from vllm_trace_diff.hw_metrics import resolve_metric_ids
+from vllm_trace_diff.classifier import aggregate_categories
+from vllm_trace_diff.diagnostics import diagnose_trace
+from vllm_trace_diff.hw_metrics import load_hw_metrics, resolve_metric_ids
 from vllm_trace_diff.intervals import Interval, compute_bubble_stats
 from vllm_trace_diff.models import BubbleStats, TraceSummary
 
@@ -464,26 +466,21 @@ def load_sync_events(
     return [(int(start), int(end)) for start, end in rows]
 
 
-def load_raw_trace(trace_path: Path, nvtx_pattern: str | None = None) -> RawTraceWindow:
-    """Open an nsys trace read-only, resolve ``[t0, t1]``, and load all window-scoped events.
-
-    Example:
-        ``raw = load_raw_trace(Path("trace_1b_decode.sqlite"), nvtx_pattern="vllm_*")``
-        - ``raw.gpu_name``   -> ``"NVIDIA A100-SXM4-40GB"``
-        - ``raw.window_ms``  -> ``1582.61``
-        - ``len(raw.kernels)`` / ``len(raw.graph_traces)`` -> ``2111`` / ``156``
-    """
-    sqlite_path = ensure_sqlite_path(trace_path)
-    with closing(open_readonly_sqlite(sqlite_path)) as conn:
-        tables = get_table_names(conn)
-        gpu_name = get_gpu_name(conn, tables)
-        nvtx_range, t0, t1 = resolve_time_window(conn, nvtx_pattern=nvtx_pattern, tables=tables)
-        kernels = load_kernel_events(conn, t0, t1, tables)
-        graph_traces = load_graph_trace_events(conn, t0, t1, tables)
-        memcpys = load_memcpy_events(conn, t0, t1, tables)
-        runtime = load_runtime_launch_counts(conn, t0, t1, tables)
-        sync_intervals = load_sync_events(conn, t0, t1, tables)
-        hw_metric_ids = resolve_metric_ids(conn, tables)
+def _load_raw_from_conn(
+    conn: sqlite3.Connection,
+    trace_path: Path,
+    nvtx_pattern: str | None = None,
+) -> RawTraceWindow:
+    """Extract a RawTraceWindow from an already-open read-only SQLite connection."""
+    tables = get_table_names(conn)
+    gpu_name = get_gpu_name(conn, tables)
+    nvtx_range, t0, t1 = resolve_time_window(conn, nvtx_pattern=nvtx_pattern, tables=tables)
+    kernels = load_kernel_events(conn, t0, t1, tables)
+    graph_traces = load_graph_trace_events(conn, t0, t1, tables)
+    memcpys = load_memcpy_events(conn, t0, t1, tables)
+    runtime = load_runtime_launch_counts(conn, t0, t1, tables)
+    sync_intervals = load_sync_events(conn, t0, t1, tables)
+    hw_metric_ids = resolve_metric_ids(conn, tables)
 
     return RawTraceWindow(
         path=str(trace_path),
@@ -499,6 +496,20 @@ def load_raw_trace(trace_path: Path, nvtx_pattern: str | None = None) -> RawTrac
         sync_intervals=sync_intervals,
         hw_metric_ids=hw_metric_ids,
     )
+
+
+def load_raw_trace(trace_path: Path, nvtx_pattern: str | None = None) -> RawTraceWindow:
+    """Open an nsys trace read-only, resolve ``[t0, t1]``, and load all window-scoped events.
+
+    Example:
+        ``raw = load_raw_trace(Path("trace_1b_decode.sqlite"), nvtx_pattern="vllm_*")``
+        - ``raw.gpu_name``   -> ``"NVIDIA A100-SXM4-40GB"``
+        - ``raw.window_ms``  -> ``1582.61``
+        - ``len(raw.kernels)`` / ``len(raw.graph_traces)`` -> ``2111`` / ``156``
+    """
+    sqlite_path = ensure_sqlite_path(trace_path)
+    with closing(open_readonly_sqlite(sqlite_path)) as conn:
+        return _load_raw_from_conn(conn, trace_path, nvtx_pattern=nvtx_pattern)
 
 
 def build_device_gpu_intervals(raw: RawTraceWindow) -> dict[int, list[Interval]]:
@@ -569,16 +580,43 @@ def compute_trace_bubbles(raw: RawTraceWindow) -> BubbleStats:
 def load_trace_summary(trace_path: Path, nvtx_pattern: str | None = None) -> TraceSummary:
     """Parse an nsys .sqlite (or .nsys-rep) trace into a normalized TraceSummary.
 
-    Planned usage (wired in Milestone 3):
-        ``summary = load_trace_summary(Path("trace_1b_decode.sqlite"), nvtx_pattern="vllm_*")``
-        returns a ``TraceSummary`` with ``bubbles``, ``categories``, ``hw_metrics``, and
-        single-trace ``diagnoses``.
+    Opens the trace once in read-only mode, extracts window-scoped events and hardware counter
+    percentiles, merges GPU intervals for busy/idle bubble stats, aggregates LLM kernel and
+    memcpy categories, and attaches rule-based bottleneck diagnoses.
 
-    TODO (Milestone 3): Wire `load_raw_trace(...)` + `compute_trace_bubbles(...)` together with:
-      1. Kernel taxonomy bucketing (`classifier.py`) & memcpy totals.
-      2. HW metric percentiles (`hw_metrics.py`).
-      3. Single-trace bottleneck heuristics (`diagnostics.py`).
+    Example:
+        ``summary = load_trace_summary(Path("trace_1b_decode.sqlite"), nvtx_pattern="vllm_*")``
+        - ``summary.bubbles.gpu_busy_pct`` -> ``99.13``
+        - ``summary.hw_metrics["dram_read"].p50`` -> ``80.0``
+        - ``summary.diagnoses`` -> ``["HBM bandwidth-bound (decode-like: ...)"]``
     """
-    raise NotImplementedError(
-        "TraceSummary assembly (categories, HW metrics, diagnostics) will be wired in Milestone 3."
+    sqlite_path = ensure_sqlite_path(trace_path)
+    with closing(open_readonly_sqlite(sqlite_path)) as conn:
+        raw = _load_raw_from_conn(conn, trace_path, nvtx_pattern=nvtx_pattern)
+        hw_metrics = load_hw_metrics(conn, raw.t0, raw.t1, set(raw.tables))
+
+    bubbles = compute_trace_bubbles(raw)
+    categories, memcpy_mb = aggregate_categories(
+        raw.kernels,
+        raw.graph_traces,
+        raw.memcpys,
+        raw.t0,
+        raw.t1,
     )
+
+    summary = TraceSummary(
+        path=raw.path,
+        gpu_name=raw.gpu_name,
+        nvtx_range=raw.nvtx_range,
+        window_ms=raw.window_ms,
+        bubbles=bubbles,
+        kernel_count=len(raw.kernels),
+        graph_replays=len(raw.graph_traces),
+        launch_calls=raw.runtime.kernel_launches,
+        graph_launch_calls=raw.runtime.graph_launches,
+        memcpy_mb=memcpy_mb,
+        categories=categories,
+        hw_metrics=hw_metrics,
+    )
+    summary.diagnoses = diagnose_trace(summary)
+    return summary

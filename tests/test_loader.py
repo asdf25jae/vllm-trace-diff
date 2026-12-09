@@ -170,8 +170,8 @@ def _create_synthetic_trace(
                 (77, 0, "A100", 5, "Tensor Active [Throughput %]"),
                 (77, 0, "A100", 18, "DRAM Read Bandwidth [Throughput %]"),
                 (77, 0, "A100", 19, "DRAM Write Bandwidth [Throughput %]"),
-                (77, 0, "A100", 22, "PCIe RX Throughput [GB/s]"),
-                (77, 0, "A100", 25, "PCIe TX Throughput [GB/s]"),
+                (77, 0, "A100", 20, "PCIe RX Throughput [Throughput %]"),
+                (77, 0, "A100", 23, "PCIe TX Throughput [Throughput %]"),
             ],
         )
 
@@ -207,7 +207,7 @@ def test_load_raw_trace_with_nvtx_glob(tmp_path: Path) -> None:
     assert raw.hw_metric_ids["sm_active"] == [(77, 3)]
     assert raw.hw_metric_ids["tensor_active"] == [(77, 5)]
     assert raw.hw_metric_ids["dram_read"] == [(77, 18)]
-    assert raw.hw_metric_ids["pcie_rx"] == [(77, 22)]
+    assert raw.hw_metric_ids["pcie_rx"] == [(77, 20)]
 
 
 def test_nvtx_interned_text_id_and_multi_match(tmp_path: Path) -> None:
