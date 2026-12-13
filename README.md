@@ -23,6 +23,14 @@ Comparing two `nsys` traces for a performance PR usually means downloading multi
 
 ---
 
+## Scope & Compatibility
+
+- **Engine-agnostic (`vLLM`, `SGLang`, `TensorRT-LLM`, and more):** Because `nsys` records standard CUDA/CUPTI tables (`KERNEL`, `GRAPH_TRACE`, `MEMCPY`, `RUNTIME`, `SYNCHRONIZATION`, `NVTX_EVENTS`, `GPU_METRICS`), `vllm-trace-diff` works out of the box on **any** CUDA workload profiled with Nsight Systems—including `vLLM`, `SGLang`, `TensorRT-LLM`, `llama.cpp` (CUDA), HuggingFace `transformers`, and custom PyTorch/Triton loops.
+  - The built-in kernel taxonomy in `classifier.py` already covers shared LLM kernels (`FlashAttention`, `FlashInfer`, `cuBLAS`/`CUTLASS`/`Marlin`, `NCCL`, `RMSNorm`/`RoPE`/`SiLU`/`GELU`). Any engine-specific custom kernels fall back cleanly into `Other Kernels` without affecting busy/idle bubbles, hardware counters, or diff calculations.
+- **Trace format (`nsys` only):** Reads **NVIDIA Nsight Systems (`.sqlite` or `.nsys-rep`)** traces. It does **not** parse PyTorch Kineto `.json` traces (use Perfetto, Meta HTA, or TraceLens for Kineto).
+
+---
+
 ## Install & Run
 
 Requires Python 3.10+ (zero third-party runtime dependencies — pure stdlib `sqlite3`).
