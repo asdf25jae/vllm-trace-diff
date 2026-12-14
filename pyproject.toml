@@ -11,7 +11,7 @@ license = { text = "MIT" }
 requires-python = ">=3.10"
 keywords = ["vllm", "nsys", "nsight-systems", "cuda", "profiling", "llm", "inference"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -21,6 +21,11 @@ classifiers = [
     "Topic :: System :: Benchmark",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/asdf25jae/vllm-trace-diff"
+Repository = "https://github.com/asdf25jae/vllm-trace-diff"
+Issues = "https://github.com/asdf25jae/vllm-trace-diff/issues"
 
 [project.scripts]
 vllm-trace-diff = "vllm_trace_diff.cli:main"
