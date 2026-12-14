@@ -1,7 +1,5 @@
 # `vllm-trace-diff`
 
-[![CI](https://github.com/asdf25jae/vllm-trace-diff/actions/workflows/ci.yml/badge.svg)](https://github.com/asdf25jae/vllm-trace-diff/actions/workflows/ci.yml)
-
 A lightweight, **zero-dependency** Python CLI that parses **NVIDIA Nsight Systems (`nsys`) `.sqlite` exports** (or auto-exports `.nsys-rep` files) to produce LLM-serving GPU breakdowns, idle-bubble diagnostics, and PR-ready before/after diffs.
 
 Works with **any** workload profiled by `nsys` — `vLLM`, `SGLang`, `TensorRT-LLM`, or custom PyTorch/Triton inference loops (with built-in kernel taxonomy rules tuned for LLM serving).
